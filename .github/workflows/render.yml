@@ -1,0 +1,114 @@
+name: Render video
+# Upload a video pack (a .zip made by Claude) into the inbox/ folder and this runs by itself.
+# You can also start it by hand: Actions > Render video > Run workflow, and type the pack's file name.
+on:
+  push:
+    paths: ["inbox/*.zip"]
+  workflow_dispatch:
+    inputs:
+      pack:
+        description: "Pack file name inside inbox/ (for example shadows-home.zip)"
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.p.outputs.tag }}
+      name: ${{ steps.p.outputs.name }}
+      pack: ${{ steps.p.outputs.pack }}
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: p
+        run: |
+          if [ -n "${{ github.event.inputs.pack }}" ]; then PACK="inbox/${{ github.event.inputs.pack }}"
+          else PACK=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- 'inbox/*.zip' | head -1); fi
+          echo "pack file: $PACK"; test -f "$PACK"
+          NAME=$(unzip -p "$PACK" pack.json | python3 -c "import sys,json;print(json.load(sys.stdin)['name'])")
+          FRAMES=$(unzip -p "$PACK" pack.json | python3 -c "import sys,json;print(json.load(sys.stdin)['frames'])")
+          SHA=$(sha256sum "$PACK" | cut -c1-8)
+          python3 - "$FRAMES" > matrix.json <<'PY'
+          import sys, json, math
+          frames = int(sys.argv[1]); n = min(20, max(1, math.ceil(frames / 540))); size = math.ceil(frames / n)
+          print(json.dumps({"include": [{"n": i, "range": f"{i*size}-{min(frames, (i+1)*size) - 1}"} for i in range(n) if i * size < frames]}))
+          PY
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"; echo "pack=$PACK" >> "$GITHUB_OUTPUT"; echo "tag=$NAME-$SHA" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+  render:
+    needs: plan
+    runs-on: ubuntu-22.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reuse this part from an earlier failed run of the same pack, if it finished there
+        id: reuse
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PREV=$(gh run list --workflow render.yml --limit 15 --json databaseId,conclusion --jq '[.[] | select(.databaseId != ${{ github.run_id }} and .conclusion == "failure")][0].databaseId')
+          mkdir -p prev
+          if [ -n "$PREV" ] && gh run download "$PREV" -n ${{ needs.plan.outputs.tag }}_part_${{ matrix.n }} -D prev && [ -f prev/part_${{ matrix.n }}.mp4 ]; then echo "found=yes" >> "$GITHUB_OUTPUT"; else echo "found=no" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/setup-node@v4
+        if: steps.reuse.outputs.found != 'yes'
+        with:
+          node-version: 20
+      - name: Unpack the studio and the video pack
+        if: steps.reuse.outputs.found != 'yes'
+        run: |
+          unzip -q studio.zip
+          unzip -q -o "${{ needs.plan.outputs.pack }}" -d blocky-studio
+      - name: System libraries for the headless browser
+        if: steps.reuse.outputs.found != 'yes'
+        run: sudo apt-get update && sudo apt-get install -y libnss3 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libgbm-dev libasound2 libxrandr2 libxkbcommon-x11-0 libxfixes3 libxcomposite1 libxdamage1 libcups2
+      - name: Install
+        if: steps.reuse.outputs.found != 'yes'
+        working-directory: blocky-studio
+        run: npm install && npm rebuild esbuild
+      - name: Render this part
+        if: steps.reuse.outputs.found != 'yes'
+        working-directory: blocky-studio
+        run: npx remotion render src/index.ts Final out/part_${{ matrix.n }}.mp4 --props=projects/${{ needs.plan.outputs.name }}/final.json --gl=swangle --crf=16 --concurrency=3 --timeout=1200000 --muted --frames=${{ matrix.range }}
+      - name: Collect the part
+        run: |
+          mkdir -p out
+          if [ -f prev/part_${{ matrix.n }}.mp4 ]; then cp prev/part_${{ matrix.n }}.mp4 out/; else cp blocky-studio/out/part_${{ matrix.n }}.mp4 out/; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.plan.outputs.tag }}_part_${{ matrix.n }}
+          path: out/part_${{ matrix.n }}.mp4
+  join:
+    needs: [plan, render]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ needs.plan.outputs.tag }}_part_*
+          path: parts
+      - name: Get ffmpeg
+        run: |
+          pip install imageio-ffmpeg
+          python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())" > ffpath.txt
+      - name: Join the parts and add the sound
+        run: |
+          FF=$(cat ffpath.txt)
+          unzip -q -o -j "${{ needs.plan.outputs.pack }}" "public/audio/${{ needs.plan.outputs.name }}.mp3" -d audio
+          N=$(ls -d parts/*_part_* | wc -l)
+          for i in $(seq 0 $((N-1))); do echo "file '$PWD/parts/${{ needs.plan.outputs.tag }}_part_$i/part_$i.mp4'" >> list.txt; done
+          "$FF" -y -f concat -safe 0 -i list.txt -c copy joined.mp4
+          "$FF" -y -i joined.mp4 -i "audio/${{ needs.plan.outputs.name }}.mp3" -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k "${{ needs.plan.outputs.name }}.mp4"
+          "$FF" -y -i "${{ needs.plan.outputs.name }}.mp4" -vf scale=480:640 -c:v libx264 -preset veryfast -crf 29 -c:a aac -b:a 96k -movflags +faststart "${{ needs.plan.outputs.name }}_small_480p.mp4"
+          ls -la *.mp4
+      - name: Publish as a release (a direct mp4 download on your phone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ needs.plan.outputs.name }}-${{ github.run_number }}" "${{ needs.plan.outputs.name }}.mp4" "${{ needs.plan.outputs.name }}_small_480p.mp4" --title "${{ needs.plan.outputs.name }}" --notes "Rendered from inbox pack ${{ needs.plan.outputs.pack }}"
