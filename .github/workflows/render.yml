@@ -34,7 +34,7 @@ jobs:
           SHA=$(sha256sum "$PACK" | cut -c1-8)
           python3 - "$FRAMES" > matrix.json <<'PY'
           import sys, json, math
-          frames = int(sys.argv[1]); n = min(20, max(1, math.ceil(frames / 540))); size = math.ceil(frames / n)
+          frames = int(sys.argv[1]); n = min(20, max(1, math.ceil(frames / 40))); size = math.ceil(frames / n)
           print(json.dumps({"include": [{"n": i, "range": f"{i*size}-{min(frames, (i+1)*size) - 1}"} for i in range(n) if i * size < frames]}))
           PY
           echo "name=$NAME" >> "$GITHUB_OUTPUT"; echo "pack=$PACK" >> "$GITHUB_OUTPUT"; echo "tag=$NAME-$SHA" >> "$GITHUB_OUTPUT"
